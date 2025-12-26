@@ -2,23 +2,21 @@
 import os
 import base64
 import json
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import streamlit as st
-from dotenv import load_dotenv
 from openai import OpenAI
 
+# ---------------- Page config ----------------
+st.set_page_config(page_title="Human-Aware Math Tutor", layout="wide")
 
-# ---------- 1) Load API key ----------
-load_dotenv()
-api_key = os.getenv("OPENAI_API_KEY")
+# ---------------- API Key (Streamlit Cloud) ----------------
+api_key = st.secrets.get("OPENAI_API_KEY", os.getenv("OPENAI_API_KEY"))
 if not api_key:
-    raise RuntimeError("OPENAI_API_KEY not found. Check your .env file.")
-
+    st.stop()  # prevents ugly stacktrace in UI
 client = OpenAI(api_key=api_key)
 
-
-# ---------- Helper ----------
+# ---------------- Helpers ----------------
 def b64_from_bytes(image_bytes: bytes) -> str:
     return base64.b64encode(image_bytes).decode("utf-8")
 
@@ -28,7 +26,6 @@ def _safe_json_load(s: str) -> Dict[str, Any]:
     try:
         return json.loads(s)
     except json.JSONDecodeError:
-        # Try extracting JSON object if wrapped
         start = s.find("{")
         end = s.rfind("}")
         if start != -1 and end != -1 and end > start:
@@ -39,7 +36,7 @@ def _safe_json_load(s: str) -> Dict[str, Any]:
     return {"parse_error": True, "raw_output": s}
 
 
-# ---------- Stage 1: context-free base analysis (NO human personalization, NO mode styling) ----------
+# ---------------- Stage 1: Base analysis (context-free) ----------------
 def stage1_base_analysis(image_bytes: bytes, problem_text: str, correct_answer: str = "") -> Dict[str, Any]:
     b64_image = b64_from_bytes(image_bytes)
 
@@ -49,7 +46,7 @@ You are the BASE ANALYSIS layer of a math tutor.
 Goal: Analyze ONLY the student's written work from the image.
 - Do NOT solve the problem from scratch.
 - Do NOT provide the full correct solution or final answer.
-- Do NOT tailor advice to student personality or preferences.
+- Do NOT tailor advice to personality or preferences.
 - Be concrete about what the student wrote (top-to-bottom).
 
 Return ONLY valid JSON with this exact schema:
@@ -90,8 +87,7 @@ Notes:
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_image}"}},
     ]
 
-    # If your OpenAI library supports response_format, this makes JSON more reliable.
-    # If it errors in your environment, comment out response_format and rely on _safe_json_load.
+    # Prefer JSON mode if available in your SDK; fallback if not.
     try:
         resp = client.chat.completions.create(
             model="gpt-4.1-mini",
@@ -102,10 +98,8 @@ Notes:
             temperature=0.2,
             response_format={"type": "json_object"},
         )
-        raw = resp.choices[0].message.content
-        return _safe_json_load(raw)
+        return _safe_json_load(resp.choices[0].message.content)
     except TypeError:
-        # Fallback: older SDK without response_format
         resp = client.chat.completions.create(
             model="gpt-4.1-mini",
             messages=[
@@ -114,11 +108,10 @@ Notes:
             ],
             temperature=0.2,
         )
-        raw = resp.choices[0].message.content
-        return _safe_json_load(raw)
+        return _safe_json_load(resp.choices[0].message.content)
 
 
-# ---------- Stage 2: 3 modes ----------
+# ---------------- Stage 2: 3 tutor modes ----------------
 def stage2_render_mode(mode: str, base_analysis: Dict[str, Any], problem_text: str) -> str:
     mode = mode.lower().strip()
     if mode not in {"socratic", "process", "keywords"}:
@@ -137,7 +130,7 @@ Rules:
 - Questions should target reasoning, not memorization.
 - Keep it precise and teacher-like.
 
-Output EXACTLY in this format:
+Output EXACTLY:
 
 [SOCRATIC MODE]
 1) ...
@@ -159,7 +152,7 @@ Rules:
 - Do NOT provide the full correct solution or final answer.
 - You MAY guide the next steps, but stop early (no full solution).
 
-Output EXACTLY in this format:
+Output EXACTLY:
 
 [PROCESS FEEDBACK MODE]
 [1] What You Tried
@@ -168,7 +161,7 @@ Output EXACTLY in this format:
 [4] How to Fix (3–6 guided steps; stop before finishing)
 [5] Strengths / Weaknesses Tags
 """
-    else:  # keywords
+    else:
         system_prompt = """
 You are MODE 3: KEYWORDS → APPROACH SELECTOR.
 
@@ -181,7 +174,7 @@ Rules:
 - Do NOT write a full solution.
 - You MAY give a decision procedure (If you see X, consider Y).
 
-Output EXACTLY in this format:
+Output EXACTLY:
 
 [KEYWORDS MODE]
 [1] Keywords / Phrases to Notice
@@ -209,38 +202,80 @@ Output EXACTLY in this format:
     return resp.choices[0].message.content.strip()
 
 
-# ---------- Streamlit UI ----------
-def main():
-    st.title("🧠 Human-Aware Math Tutor (3 Modes)")
-    st.write("Upload a student's work and choose a mode: Socratic questions, Process feedback, or Keywords → Approach.")
+# ---------------- Stage 3: Suggested Study Materials page generator ----------------
+def generate_study_materials(problem_text: str, base_analysis: Dict[str, Any]) -> str:
+    """
+    Generates suggestions (topics, drills, resource search terms).
+    No copyrighted content, no full solutions.
+    """
+    system_prompt = """
+You are a study-planning assistant for AP Calc / contest math.
+
+Use the problem_text + base_analysis (tags, first turning point, typical errors) to propose:
+- targeted topics
+- concrete practice drills
+- specific resource TYPES (NOT copied content)
+- search terms a student can use (e.g., "separable differential equations IVP practice")
+
+Rules:
+- Do NOT solve the problem.
+- Do NOT include long copied passages from any textbook.
+- Keep it practical and specific.
+
+Output format:
+
+[STUDY MATERIALS]
+[1] What to practice next (top 3)
+- Topic: ...
+  Why: ...
+  Drill: ...
+  Search terms: ...
+
+[2] Mini practice set design (what to do this week)
+- Day 1: ...
+- Day 2: ...
+- Day 3: ...
+
+[3] Common traps to watch (based on this work)
+- ...
+"""
+    payload = {"problem_text": problem_text, "base_analysis": base_analysis}
+
+    resp = client.chat.completions.create(
+        model="gpt-4.1-mini",
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+        temperature=0.2,
+    )
+    return resp.choices[0].message.content.strip()
+
+
+# ---------------- UI Pages ----------------
+def page_tutor():
+    st.header("Tutor")
+    st.write("Upload student work and choose a mode.")
 
     mode_label = st.selectbox(
-        "Choose tutor mode",
+        "Tutor mode",
         ["Process feedback", "Socratic questions", "Keywords → approach"],
         index=0,
     )
-    mode_map = {
-        "Process feedback": "process",
-        "Socratic questions": "socratic",
-        "Keywords → approach": "keywords",
-    }
+    mode_map = {"Process feedback": "process", "Socratic questions": "socratic", "Keywords → approach": "keywords"}
     mode = mode_map[mode_label]
 
     problem_text = st.text_area(
-        "Problem text (type it or paste it)",
-        value="Solve the initial value problem shown in the student work.",
+        "Problem text",
+        value=st.session_state.get("problem_text", "Solve the initial value problem shown in the student work."),
         height=110,
     )
-
     correct_answer = st.text_input(
-        "(Optional) Correct final answer (for verification only — you can leave blank)",
-        value="",
+        "(Optional) Correct final answer (verification only — can leave blank)",
+        value=st.session_state.get("correct_answer", ""),
     )
 
-    uploaded_file = st.file_uploader(
-        "Upload student work (PNG/JPG)",
-        type=["png", "jpg", "jpeg"],
-    )
+    uploaded_file = st.file_uploader("Upload student work (PNG/JPG)", type=["png", "jpg", "jpeg"])
 
     if uploaded_file is not None:
         st.image(uploaded_file, caption="Student solution preview", use_container_width=True)
@@ -252,16 +287,23 @@ def main():
 
         image_bytes = uploaded_file.read()
 
-        with st.spinner("Stage 1: Analyzing work (context-free)..."):
+        with st.spinner("Stage 1: Analyzing student work..."):
             base = stage1_base_analysis(image_bytes=image_bytes, problem_text=problem_text, correct_answer=correct_answer)
 
         if base.get("parse_error"):
-            st.warning("Base analysis JSON parsing failed. Showing raw output for debugging:")
+            st.error("Base analysis JSON parsing failed.")
             st.code(base.get("raw_output", ""), language="json")
             return
 
-        with st.spinner(f"Stage 2: Rendering mode = {mode_label}..."):
+        with st.spinner(f"Stage 2: Generating {mode_label} output..."):
             report = stage2_render_mode(mode=mode, base_analysis=base, problem_text=problem_text)
+
+        # Save to session so other pages can use it
+        st.session_state["problem_text"] = problem_text
+        st.session_state["correct_answer"] = correct_answer
+        st.session_state["base_analysis"] = base
+        st.session_state["last_report"] = report
+        st.session_state["last_mode"] = mode
 
         st.success("Done.")
         st.subheader("Tutor Output")
@@ -271,13 +313,93 @@ def main():
             st.json(base)
 
         st.download_button(
-            label="📥 Download output as .txt",
+            label="Download output as .txt",
             data=report,
             file_name=f"tutor_{mode}.txt",
             mime="text/plain",
         )
 
 
+def page_student_analysis():
+    st.header("Student Analysis")
+    base = st.session_state.get("base_analysis")
+    if not base:
+        st.info("Run the Tutor page first so I have a base analysis to display.")
+        return
+
+    st.subheader("Process summary")
+    st.write(base.get("process_summary", ""))
+
+    st.subheader("First turning point")
+    tp = base.get("first_turning_point", {})
+    st.write(f"Line/Chunk: {tp.get('line_id', 'N/A')}")
+    st.write(tp.get("why_it_matters", ""))
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("Strength tags")
+        for item in base.get("tags", {}).get("strengths", []):
+            st.write(f"- **{item.get('tag','')}**: {item.get('evidence','')}")
+    with col2:
+        st.subheader("Weakness tags")
+        for item in base.get("tags", {}).get("weaknesses", []):
+            st.write(f"- **{item.get('tag','')}**: {item.get('evidence','')}")
+
+    st.subheader("Step-by-step feedback (from image)")
+    for fp in base.get("feedback_points", []):
+        st.write(
+            f"- **Line/Chunk {fp.get('line_id')}** — {fp.get('verdict')} "
+            f"({fp.get('error_type')}): {fp.get('what_the_student_did')} "
+            f"— {fp.get('notes')}"
+        )
+
+    st.subheader("Socratic questions (base)")
+    for q in base.get("socratic_questions", []):
+        st.write(f"- {q}")
+
+    with st.expander("Raw JSON"):
+        st.json(base)
+
+
+def page_study_materials():
+    st.header("Suggested Study Materials")
+    base = st.session_state.get("base_analysis")
+    problem_text = st.session_state.get("problem_text", "")
+
+    if not base or not problem_text:
+        st.info("Run the Tutor page first so I have the problem + base analysis.")
+        return
+
+    if st.button("Generate study materials"):
+        with st.spinner("Generating targeted materials..."):
+            materials = generate_study_materials(problem_text=problem_text, base_analysis=base)
+        st.session_state["materials"] = materials
+
+    materials = st.session_state.get("materials")
+    if materials:
+        st.subheader("Study plan")
+        st.write(materials)
+        st.download_button(
+            label="Download study materials as .txt",
+            data=materials,
+            file_name="study_materials.txt",
+            mime="text/plain",
+        )
+    else:
+        st.write("Click **Generate study materials** to create a targeted plan.")
+
+
+def main():
+    st.sidebar.title("Navigation")
+    page = st.sidebar.radio("Go to", ["Tutor", "Student Analysis", "Suggested Study Materials"])
+
+    if page == "Tutor":
+        page_tutor()
+    elif page == "Student Analysis":
+        page_student_analysis()
+    else:
+        page_study_materials()
+
+
 if __name__ == "__main__":
     main()
-
